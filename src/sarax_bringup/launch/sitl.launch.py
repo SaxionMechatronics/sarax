@@ -17,6 +17,7 @@ Usage:
 """
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, RegisterEventHandler
+from launch.conditions import IfCondition
 from launch.event_handlers import OnProcessExit
 from launch.substitutions import (
     Command,
@@ -42,6 +43,11 @@ def generate_launch_description():
         description="Which controller to spawn besides joint_state_broadcaster.",
     )
     controller = LaunchConfiguration("controller")
+    camera_arg = DeclareLaunchArgument(
+        "camera",
+        default_value="true",
+        description="Publish the Gazebo camera TF (needs the camera in the spawned model; scripts/ros.sh passes it from SARAX_CAMERA).",
+    )
 
     xacro_file = PathJoinSubstitution(
         [FindPackageShare("sarax_description"), "urdf", "sarax_plus.urdf.xacro"]
@@ -93,6 +99,7 @@ def generate_launch_description():
             get("frames.gz_camera"),
         ],
         output="screen",
+        condition=IfCondition(LaunchConfiguration("camera")),
     )
 
     base_link_bridge = Node(
@@ -109,6 +116,7 @@ def generate_launch_description():
 
     return LaunchDescription([
         controller_arg,
+        camera_arg,
         rsp,
         jsb_spawner,
         after_jsb,

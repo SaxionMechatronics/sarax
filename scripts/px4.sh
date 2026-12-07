@@ -8,6 +8,7 @@
 #   pixi run ros
 #
 # Invoke via:  pixi run px4
+# With the simulated camera:  SARAX_CAMERA=1 pixi run px4   (and the same for `pixi run ros`)
 # The pixi environment already has ROS 2 and Gazebo activated.
 set -euo pipefail
 
@@ -133,6 +134,25 @@ if n != 1:
 open(path, "w").write(text)
 PY
     echo ">>> Arm plugin removed from the model (SARAX_GZ_ARM_PLUGIN=0): no ros2_control inside Gazebo."
+fi
+# SARAX_CAMERA: the simulated RGB-D camera is optional and off by default (rendering it is
+# the most expensive part of the simulation). SARAX_CAMERA=1 keeps it; otherwise the camera
+# link, its joint and its sensor are removed from the spawned model. `pixi run ros` must
+# be started with the same value.
+if [ "${SARAX_CAMERA:-0}" != 1 ]; then
+    python3 - "$MODEL_SDF" <<'PY'
+import re
+import sys
+
+path = sys.argv[1]
+text = open(path).read()
+text, n_link = re.subn(r"\s*<link name='camera_link'>.*?</link>", "", text, flags=re.S)
+text, n_joint = re.subn(r"\s*<joint name='camera_joint'.*?</joint>", "", text, flags=re.S)
+if (n_link, n_joint) != (1, 1):
+    sys.exit(f"expected one camera link and joint in {path}, found {n_link} and {n_joint}")
+open(path, "w").write(text)
+PY
+    echo ">>> Camera removed from the model (SARAX_CAMERA is not 1): no camera rendering."
 fi
 echo ">>> Spawning sarax_plus_0 from $MODEL_SDF"
 gz service -s /world/default/create --reqtype gz.msgs.EntityFactory \

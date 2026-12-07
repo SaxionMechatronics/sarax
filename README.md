@@ -323,9 +323,26 @@ Its defaults are X in `[-1.35, 1.35]` m, `abs(Y) <= 1.35` m, Z in `[0.30, 4.20]`
 and range at most 6 m. Override the crop arguments above to tune the real scene.
 The filter code is unchanged.
 
-`pixi run ros` remains the simulation startup: robot state publisher, controller
-spawners, the Gazebo camera bridge, and the simulation-configured cloud filter.
+`pixi run ros` remains the simulation startup: robot state publisher and controller
+spawners, plus (only with `SARAX_CAMERA=1`) the Gazebo camera bridge and the
+simulation-configured cloud filter.
 Use one camera/filter startup at a time when they share the default topic names.
+
+### Simulated camera (optional)
+
+The Gazebo RGB-D camera is **off by default**: rendering it is the most expensive part of the
+simulation and a controller or arm test does not need it. Without it, `scripts/px4.sh` removes the
+camera link, joint and sensor from the spawned model, `scripts/ros.sh` starts no camera bridge or
+cloud filter, and `scripts/ros.sh` passes `camera:=false` to `sitl.launch.py`, which then publishes no camera TF (the launch default stays `true` for applications with their own startup scripts). The URDF `camera_link`
+stays, so the robot description and its frames do not change.
+
+```bash
+SARAX_CAMERA=1 pixi run px4     # terminal 1
+SARAX_CAMERA=1 pixi run ros     # terminal 2, same value as px4
+```
+
+Both tasks must be started with the same value. Applications that need the camera set it
+themselves (the vision-repo's `pixi run up` does).
 
 ### Camera frames without PX4 or motors
 
