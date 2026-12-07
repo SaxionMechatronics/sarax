@@ -3,8 +3,8 @@
 ROS 2 control stack for a **coaxial octocopter (~9.5 kg) with a 2-DoF manipulator arm**, using PX4 for flight and `gz_ros2_control` for manipulator control in Gazebo Harmonic.
 
 ```
-Platform:  PX4 v1.16 · ROS 2 Humble · Gazebo Harmonic (gz-sim 8)
-Hardware:  SARAX+ coaxial octocopter · 2-DoF manipulator (±30 N·m per joint)
+Platform:  PX4 v1.17 · ROS 2 Humble · Gazebo Harmonic (gz-sim 8)
+Hardware:  SARAX+ coaxial octocopter · 2-DoF manipulator (±5 N·m per motor)
 ```
 
 ---
@@ -14,6 +14,10 @@ Hardware:  SARAX+ coaxial octocopter · 2-DoF manipulator (±30 N·m per joint)
 - **Joint-space impedance control** with pluggable laws (PD, PD + gravity compensation)
 - **Runtime gain tuning** — stiffness and damping are `ros2 param set`-able without restart
 - **Full SITL** — PX4 + Gazebo Harmonic + ROS 2, all launched from two terminal commands
+- **Real arm on AK60 motors** over SocketCAN, with the belt mapping between joints and motors (`sarax_arm_system`) and a per-motor torque clamp
+- **Fold and extend** the arm with one service (`~/move_to_pose`), from named poses in the platform profile
+- **One hardware bringup** (`pixi run hardware`): CAN, arm, XRCE agent, `state_bridge` and `ros2 bag record`
+- **Platform profiles** (`SARAX_TARGET=sitl|hw`) for motors, limits, poses, frame names and PX4 parameters
 - **Self-contained environment** via [pixi](https://pixi.sh) — no system-wide ROS 2 or Gazebo installation required
 - **Manipulator-only mode** for controller development without a running drone
 
@@ -23,7 +27,7 @@ Hardware:  SARAX+ coaxial octocopter · 2-DoF manipulator (±30 N·m per joint)
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│  PX4 SITL (make px4_sitl gz_sarax_plus)                     │
+│  PX4 SITL (standalone, attached to sarax_plus_0)            │
 │    ├── Flight controller (attitude / position loops)         │
 │    └── gz_bridge  ──────────────────────────────────────┐   │
 └─────────────────────────────────────────────────────────│───┘
@@ -42,7 +46,8 @@ Hardware:  SARAX+ coaxial octocopter · 2-DoF manipulator (±30 N·m per joint)
 │    └── joint_impedance_controller                            │
 │         └── ImpedanceLaw (pluginlib)                         │
 │              ├── PDLaw            (PD only)                  │
-│              └── PDGravityLaw     (PD + gravity compensation) │
+│              ├── PDGravityLaw     (PD + analytic gravity)    │
+│              └── PDPinocchioGravityLaw (PD + RNEA gravity)   │
 └─────────────────────────────────────────────────────────────┘
 ```
 
@@ -54,8 +59,11 @@ Hardware:  SARAX+ coaxial octocopter · 2-DoF manipulator (±30 N·m per joint)
 | `sarax_msgs` | messages | `ImpedanceGains.msg` |
 | `sarax_description` | config | URDF/xacro, meshes, RViz config |
 | `sarax_impedance_controller` | library | ros2_control controller + pluggable impedance laws |
+| `sarax_arm_system` | library | `SaraxArmSystem`: ros2_control system that applies the belt transmission (joint space <-> motor space) on top of a motor-space driver and clamps the torque per motor |
 | `sarax_tmotor_ak60_driver` | library | Real AK60 motor feedback and effort commands over SocketCAN |
 | `sarax_bringup` | config | Launch files and `controllers.yaml` |
+| `sarax_px4_bridge` | executable + library | PX4 link: `state_bridge` (`/fmu/out/vehicle_odometry` to `/sarax/odom` and the world to base_link TF), ENU/FLU to NED/FRD frame helpers (`frames.hpp`, `sarax_px4_bridge.frames`) |
+| `sarax_perception` | executable | `cloud_filter_node`: ROI crop of the camera cloud (`camera_frame_type` `x_forward` or `optical`) |
 | `sarax_gz_sim` | config | Gazebo model SDF and world files |
 | `sarax_torque_poc` | executable | Proof-of-concept direct torque publisher |
 | `sarax_docs` | docs | Sphinx + Doxygen sources |
@@ -86,7 +94,7 @@ pixi run install
 `pixi run install` will:
 
 1. Remove any conflicting system-wide `gz_ros2_control` apt packages (if present)
-2. Clone `gz_ros2_control` (Harmonic, from source) and PX4-Autopilot (`v1.16.0-sarax-sim`) via vcstool
+2. Clone `gz_ros2_control` (Harmonic, from source) and PX4-Autopilot (`v1.17.0-sarax-sim`: v1.17.0 + airframe 8001 + C++17 build) via vcstool. The Gazebo model is `src/sarax_gz_sim/models/sarax_plus`; `pixi run px4` spawns it, then PX4 attaches
 3. Remove `ign_ros2_control` (Fortress) from the source tree — it registers duplicate pluginlib descriptors that crash the Harmonic runtime
 4. Build the ROS 2 workspace with colcon
 
@@ -95,6 +103,27 @@ pixi run install
 ---
 
 ## Usage
+
+### Platform profiles
+
+Platform values live in one YAML per target in
+`src/sarax_bringup/config/profiles/` (`sitl.yaml`, `hw.yaml`). `SARAX_TARGET=sitl|hw`
+picks the profile; unset means `sitl`, any other value is an error that lists the
+available targets. The SITL bringup (`sitl.launch.py`, `scripts/px4.sh`), the
+`manipulator_only` launch and the AK60 bringup (`ak60_hardware.launch.py`,
+`scripts/motor_hardware.sh`) read their values from it:
+
+| Profile | Holds |
+| --- | --- |
+| `sitl` | `use_sim_time`, SITL-only PX4 parameters (`px4_params`, e.g. `NAV_DLL_ACT=0`; an exported `PX4_PARAM_<NAME>` still wins), Gazebo frame names and camera transform, `manipulator_only` model name and spawn height |
+| `hw` | CAN interface and bitrate, motor IDs, gains, impedance law, reference/feedback timeouts |
+
+A launch file asked for a value its profile does not have (for example
+`SARAX_TARGET=hw ros2 launch sarax_bringup sitl.launch.py`) stops with a message
+naming the profile and the key. Hardware-only bringups (`ak60_hardware.launch.py`,
+`pixi run motor_hardware`) treat an unset `SARAX_TARGET` as `hw`, and `scripts/px4.sh`
+refuses anything but `sitl`. Query a value from a shell with the overlay sourced:
+`python3 -m sarax_bringup.profile get motors.motor_1.id`.
 
 ### Real manipulator hardware
 
@@ -114,7 +143,7 @@ launches the real AK60 system with your two-motor settings:
 | --- | --- |
 | Motor IDs (`mani_joint_1`, `mani_joint_2`) | 2, 3 |
 | Impedance law | `sarax_impedance_controller::PDGravityLaw` |
-| Effort limits | 7, 7 |
+| Effort limits | 5, 5 (URDF `effort_limit`, not in the profile) |
 | Stiffness | 9.0, 5.0 |
 | Damping | 1.0, 1.0 |
 | Maximum position error | 1.0 rad |
@@ -139,9 +168,10 @@ network-device configuration.
 
 Other launch arguments can be appended, for example
 `pixi run motor_hardware motor_1_stiffness:=8.0`. Ctrl+C stops the ROS launch.
-To change the task's default motor settings, edit the arguments in the final
-`ros2 launch` command in `scripts/motor_hardware.sh`, then restart the task.
-No rebuild is needed for these script changes.
+The motor settings in the table are the `hw` platform profile (see
+[Platform profiles](#platform-profiles)). To change them, edit
+`src/sarax_bringup/config/profiles/hw.yaml` and restart the task; with
+`--symlink-install` (what `pixi run build` uses) no rebuild is needed.
 
 Terminal 2 stays manual. Prepare its environment as before:
 
@@ -170,9 +200,11 @@ controllers inactive; no motor commands are sent by launching. No simulated feed
 reference publisher is loaded. The full activation sequence and current
 hardware limitations are in [the driver README](src/sarax_tmotor_ak60_driver/README.md).
 
-The underlying `ros2 launch sarax_bringup ak60_hardware.launch.py` still uses its
-original defaults when called directly; the two-motor settings above belong to
-the Pixi task.
+The underlying `ros2 launch sarax_bringup ak60_hardware.launch.py` takes the same
+defaults from the `hw` profile (it defaults to `hw` when `SARAX_TARGET` is unset;
+an explicit `SARAX_TARGET=sitl` fails because that profile has no motors).
+`hardware_verified` is not profile data: it stays `false` unless you pass
+`hardware_verified:=true` (the Pixi task does).
 
 The control path is:
 
@@ -183,10 +215,51 @@ CAN feedback -> real driver -> controller state interfaces and /joint_states
 ```
 
 The topic and real joint names stay the same as in the simulation. One configured
-motor needs one reference position; two need two. Point-cloud filtering and
-MLS/PCA normal estimation and TF-based normal selection are available below.
+motor needs one reference position; two need two. Point-cloud filtering is available below.
 Motion planning can later feed this existing controller interface. The
 impedance-controller source and the simulation configuration are unchanged.
+
+### One hardware bringup with flight recording
+
+`pixi run hardware` starts everything the companion computer needs for a flight: CAN setup,
+the arm through the transmission layer (`SaraxArmSystem` with the AK60 driver), the XRCE
+agent, `state_bridge` and `ros2 bag record`. It uses the `hw` profile (`SARAX_TARGET`
+defaults to `hw`; anything else is refused).
+
+```bash
+pixi run hardware                                   # real AK60 motors
+pixi run hardware can_interface:=can1               # explicit adapter (as for motor_hardware)
+pixi run hardware can_setup:=skip can_interface:=can0   # adapter already configured
+pixi run hardware agent_args:='serial --dev /dev/ttyUSB0 -b 921600'   # FC on a serial port
+pixi run hardware extra_topics:='/inspection_target /operator/status'
+pixi run hardware hardware:=mock                    # mock arm, no CAN adapter, controllers active
+```
+
+- **CAN** is set up by `scripts/hardware.sh` before the launch (it needs `sudo` and a terminal),
+  with the same adapter detection as `motor_hardware`. `hardware:=mock` and `can_setup:=skip`
+  skip it. With no adapter, an ambiguous or missing one, or a failed `ip` command, it stops
+  with the reason and starts nothing.
+- **Arm**: real motors stay unconfigured and the controllers inactive, as with `motor_hardware`
+  (activation stays manual). `hardware:=mock` runs the same stack on
+  `mock_components/GenericSystem` and activates it at launch; the mock joints do not move
+  under torque, so use it for the wiring, the recording and the services, not for dynamics.
+  Arm arguments such as `motor_1_stiffness:=8.0` go to `ak60_hardware.launch.py`.
+- **Agent**: `scripts/agent.sh` with `agent_args` (default `udp4 -p 8888`, which is SITL);
+  `agent:=false` if you run it yourself. The agent speaks Fast DDS, so this task uses
+  `rmw_fastrtps_cpp` (override with `RMW_IMPLEMENTATION`); a second terminal needs the same.
+  `ROS_DOMAIN_ID` defaults to 0 and must equal PX4's `UXRCE_DDS_DOM_ID`.
+- **Recording**: one bag per flight in `$SARAX_BAG_DIR` (default `bags/`, git-ignored) as
+  `flight_<timestamp>`, started with the launch and closed when you stop it with Ctrl+C. The
+  platform topics are `/fmu/out/*`, `/joint_states`,
+  `/joint_impedance_controller/commanded_torque` and `/joint_impedance_controller/reference_active`
+  (`sarax_bringup/recording.py`). An application adds its own through
+  `extra_topics:='/a /b'` (absolute names, spaces or commas); `bag_dir:=` sets the directory
+  and `record:=false` switches the recording off. The PX4 ULog stays on the flight controller.
+
+PX4 SITL can stand in for the vehicle: start `SARAX_GZ_ARM_PLUGIN=0 pixi run px4` (the model is
+spawned without its `gz_ros2_control` plugin, which would clash with the arm's own controller
+manager) and run `pixi run hardware hardware:=mock` with the same `ROS_DOMAIN_ID` (PX4 SITL
+follows it).
 
 ### Real camera and point-cloud filtering
 
@@ -250,195 +323,55 @@ Its defaults are X in `[-1.35, 1.35]` m, `abs(Y) <= 1.35` m, Z in `[0.30, 4.20]`
 and range at most 6 m. Override the crop arguments above to tune the real scene.
 The filter code is unchanged.
 
-The v1 simulation-to-hardware differences are traced in
-[Camera frame analysis](CAMERA_FRAME_ANALYSIS.md), including a numerical example
-from a saved selection and the proposed camera-to-NED integration boundary.
-
-`pixi run ros` remains the simulation startup: robot state publisher, controller
-spawners, the Gazebo camera bridge, and the simulation-configured cloud filter.
+`pixi run ros` remains the simulation startup: robot state publisher and controller
+spawners, plus (only with `SARAX_CAMERA=1`) the Gazebo camera bridge and the
+simulation-configured cloud filter.
 Use one camera/filter startup at a time when they share the default topic names.
 
-### MLS and PCA normal estimation
+### Simulated camera (optional)
 
-`sarax_perception` contains `cloud_filter_node`, `mls_normal_node`, and
-`pca_normal_node`. The MLS and PCA C++ implementations are copied unchanged;
-their launch files expose the existing ROS parameters as overridable arguments.
-
-Build after adding or changing C++ code:
-
-```bash
-pixi run build --packages-select sarax_perception
-```
-
-With the simulation camera/filter running, choose either estimator:
+The Gazebo RGB-D camera is **off by default**: rendering it is the most expensive part of the
+simulation and a controller or arm test does not need it. Without it, `scripts/px4.sh` removes the
+camera link, joint and sensor from the spawned model, `scripts/ros.sh` starts no camera bridge or
+cloud filter, and `scripts/ros.sh` passes `camera:=false` to `sitl.launch.py`, which then publishes no camera TF (the launch default stays `true` for applications with their own startup scripts). The URDF `camera_link`
+stays, so the robot description and its frames do not change.
 
 ```bash
-pixi run mls
+SARAX_CAMERA=1 pixi run px4     # terminal 1
+SARAX_CAMERA=1 pixi run ros     # terminal 2, same value as px4
 ```
 
-Or run `pixi run pca`. Both preserve the original simulation default
-`use_sim_time:=true`. With the real camera/filter running through
-`pixi run camera_hardware`, use:
+Both tasks must be started with the same value. Applications that need the camera set it
+themselves (the vision-repo's `pixi run up` does).
 
-```bash
-pixi run mls use_sim_time:=false
-```
+### Camera frames without PX4 or motors
 
-For PCA on the real camera, use `pixi run pca use_sim_time:=false`.
-The tasks source the workspace overlay and use Cyclone DDS unless
-`RMW_IMPLEMENTATION` is already set. Use the same ROS domain and middleware as
-the camera/filter processes.
-
-Override any of the following launch arguments; they are passed to the node as
-typed ROS parameters. Defaults match the previous estimator launch files:
-
-| Argument | MLS default | PCA default | Meaning |
-| --- | --- | --- | --- |
-| `use_sim_time` | `true` | `true` | Use `/clock`; set `false` for the real camera. |
-| `input_topic` | `/camera/points_filtered` | `/camera/points_filtered` | Input `PointCloud2` topic. |
-| `output_topic` | `/mls_normals` | `/pca_normals` | Output points with normals. |
-| `search_radius` | `0.2` | — | MLS neighbourhood radius in metres. |
-| `polynomial_order` | `2` | — | MLS polynomial fitting order. |
-| `sqr_gauss_param` | `-1.0` | — | MLS Gaussian parameter squared; negative uses `search_radius²`. |
-| `k_neighbors` | — | `500` | Number of neighbours used for PCA normal estimation. |
-| `voxel_size` | `0.007` | `0.01` | Downsampling cell size in metres. |
-| `max_range` | `5.0` | `5.0` | Maximum distance from the camera origin in metres. |
-| `arrow_scale` | `0.3` | `0.3` | Normal-arrow length in metres. |
-| `arrow_step` | `5` | `2` | Draw an arrow for every Nth output point. |
-| `csv_output_path` | Empty | Empty | Optional CSV output file; empty disables saving. |
-
-For example:
-
-```bash
-pixi run mls use_sim_time:=false search_radius:=0.1 voxel_size:=0.005
-pixi run pca use_sim_time:=false k_neighbors:=100 input_topic:=/my_camera/points_filtered
-```
-
-Use `pixi run mls --show-args` or `pixi run pca --show-args` to list arguments
-without starting a node. The default values are declared in
-`src/sarax_perception/launch/mls_normal_launch.py` and `pca_normal_launch.py`.
-
-Each estimator processes its first nonempty cloud and republishes the stored
-result at 1 Hz. Restart it to capture another scene or apply new parameters.
-The marker topics remain `/mls_normal_markers` and `/pca_normal_markers`.
-Point and normal coordinates remain in the input cloud's frame; this step adds
-no world-frame conversion or motion commands.
-
-### Camera frames and normal selector v1 without PX4 or motors
-
-The robot description now has a fixed `base_link -> camera_link` joint. Its
-translation and roll/pitch/yaw are **provisionally zero**, so the camera reference
-has the same origin and axes as the base. Replace the joint's origin in
-`src/sarax_description/urdf/sarax_plus.urdf.xacro` with measured mounting values
-before treating the projected coordinates as calibrated physical locations.
-The old simulation mounting had a backward-facing camera; it was not aligned
-with the base in orientation.
-
-The RealSense driver continues publishing its own internal sensor transforms.
-The temporary setup is:
+The robot description has a fixed `base_link -> camera_link` joint (mounting values
+in the `camera_fixed_joint` entry of `src/sarax_description/urdf/sarax_plus.urdf.xacro`).
+The RealSense driver publishes its own internal sensor transforms:
 
 ```text
 world -> base_link -> camera_link -> camera_depth_frame -> camera_depth_optical_frame
-        identity      provisional       RealSense driver transforms
+        identity      URDF            RealSense driver transforms
 ```
 
-Build the updated packages once:
+Build once, then run each command in a separate terminal:
 
 ```bash
 pixi run build --packages-select sarax_description sarax_perception
-```
-
-Run each command below in a separate terminal from the workspace directory.
-Start the camera only if another RealSense process is not already using it:
-
-```bash
 pixi run perception_frames
-```
-
-```bash
 pixi run camera_hardware
 ```
 
-```bash
-pixi run mls use_sim_time:=false
-```
-
-```bash
-pixi run select_mls_v1
-```
-
-For PCA, replace the last two commands with `pixi run pca use_sim_time:=false`
-and `pixi run select_v1`.
-
 `perception_frames` runs `robot_state_publisher` and an identity static transform
-from `world` to `base_link`. It starts no controller manager, motor driver,
-joint-state generator, or PX4 process. Motors do not need to be connected.
-Its `world` is a stationary reference with the base's axes, **not PX4 NED**.
-The camera and base must remain fixed relative to this assumed world while
-checking the resulting geometry.
+from `world` to `base_link`. It starts no controller manager, motor driver, or PX4
+process. Its `world` is a stationary reference with the base's axes, **not PX4 NED**.
+If the motor launch already supplies `robot_state_publisher`, use
+`pixi run perception_frames publish_robot_description:=false`; disable the temporary
+world transform with `publish_test_world:=false` once a real world-to-base pose exists.
 
-The mounting values are in the `camera_fixed_joint` entry of
-`src/sarax_description/urdf/sarax_plus.urdf.xacro`. Change its `xyz` and `rpy`
-when the real mounting has been measured, then restart the frame publisher.
-The old simulation used a backward-facing camera (yaw approximately pi);
-the current provisional joint has matching camera/base axes (zero yaw).
-The optical frame still has its own RealSense rotation. With the defaults,
-an optical point `(0, 0, 1)` is expressed as `(1, 0, 0)` in `world`.
-
-The fixed camera chain works without arm feedback. Moving arm frames and the
-selector's optional arm-joint snapshot require `/joint_states`; no synthetic
-joint feedback is generated by this launch.
-
-In RViz, set Fixed Frame to `world` and add the filtered PointCloud2 topic and a
-MarkerArray display for `/normal_selector/markers`. The v1 UI retains its
-sampling and highlighting behavior: with 20 candidates, enter an index from
-**0 to 19**. The selected arrow becomes green. Ctrl+C stops the selector.
-
-The selector looks up TF from the incoming cloud's actual `header.frame_id` to
-`target_frame` at the captured cloud stamp. It translates and rotates the point,
-rotates and normalizes the normal, and saves the result. It no longer waits for
-commander's `/sarax/world_ned/camera_pose` topic or applies the simulation's
-legacy point-cloud mapping. A missing transform prevents saving that selection;
-it does not silently substitute a different pose.
-
-The output defaults to **`~/selected_normal_tf.yaml`**. It retains the original
-camera-frame point/normal and stores `world_contact`, `world_normal`, and
-`ee_target_world` using `x/y/z` fields in the named `world_frame`. Pose metadata
-is labelled `frame_convention: TF`. It does not overwrite the original
-`~/selected_normal.yaml` or label these base-aligned coordinates as NED. The old
-v1 planner expects NED and cannot consume this output unchanged.
-
-The inherited staging-pose calculation is reported as geometry in the Z-up
-target frame. Its Z limits are relative to that frame's origin, not measured
-ground clearance. No flight or motor command is sent by the selector.
-
-Selector ROS parameters can be overridden after the Pixi task with `-p`:
-
-```bash
-pixi run select_mls_v1 -p num_arrows:=10 -p target_frame:=base_link \
-  -p output_file:=/tmp/selected_normal_tf.yaml
-```
-
-| Parameter | Default |
-| --- | --- |
-| `input_topic` | `/mls_normals` for `select_mls_v1`; `/pca_normals` for `select_v1` |
-| `target_frame` | `world` |
-| `num_arrows` | `20` |
-| `arrow_scale` | `0.15` m |
-| `fresh_cloud_topic` | `/camera/points_filtered` |
-| `output_file` | `~/selected_normal_tf.yaml` |
-| `standoff` | `0.05` m |
-| `preplan_distance` | `1.8` m |
-| `preplan_alt_offset` | `0.3` m in target +Z |
-| `preplan_min_alt` | `0.8` m minimum target Z |
-
-If the motor launch already supplies `robot_state_publisher`, do not start a
-second copy with the same frames. Use
-`pixi run perception_frames publish_robot_description:=false` to supply only
-the temporary world transform. When a real world-to-base pose publisher is
-introduced, disable the temporary one with `publish_test_world:=false`. A live
-PX4 reference, its conventions, capture-time transforms, and the planner's
-interface will be integrated separately; this step does not validate them.
+Normal estimation (MLS/PCA) and the normal selector live in the vision-repo; they
+consume `/camera/points_filtered`.
 
 ### Manipulator only (no drone)
 
@@ -454,7 +387,7 @@ pixi shell
 ros2 launch sarax_bringup manipulator_only.launch.py
 ```
 
-Send a step reference:
+Send a step reference (streamed until Ctrl-C; the arm then holds its pose, see the reference watchdog):
 ```bash
 ros2 launch sarax_bringup send_step_reference.launch.py q1:=0.5 q2:=-0.3
 ```
@@ -472,7 +405,7 @@ The task sources the workspace overlay and adds the default Pixi environment's
 library directory to `LD_LIBRARY_PATH`. It derives this directory from the
 workspace location, so no username or absolute installation path is required.
 
-Wait for `Gazebo world is ready` and `Ready for takeoff!` in the output.
+Wait for `>>> Spawning sarax_plus_0`, start terminal 2, then wait for `Ready for takeoff!`.
 
 **Terminal 2** — ROS 2 side:
 ```bash
@@ -488,6 +421,30 @@ Once hovering, send a manipulator reference:
 ```bash
 ros2 launch sarax_bringup send_step_reference.launch.py q1:=0.3 q2:=-0.4
 ```
+
+### PX4 link (XRCE agent and state bridge)
+
+PX4 talks to ROS 2 through the Micro XRCE-DDS Agent; `px4_msgs` (release/1.17, pinned in
+`deps.repos`, matching PX4 v1.17.0) defines the `/fmu/*` topics. The agent is not packaged for
+conda: install v2.4.x once as described in the header of `scripts/agent.sh` (or set
+`SARAX_XRCE_AGENT`).
+
+```bash
+pixi run agent                                        # SITL: udp4 -p 8888 (SARAX_XRCE_PORT changes the port)
+pixi run agent serial --dev /dev/ttyUSB0 -b 921600    # vehicle: companion computer on the FC's serial link
+pixi run state_bridge                                 # /fmu/out/vehicle_odometry -> /sarax/odom + TF world -> base_link
+```
+
+Arguments after `agent` go to `MicroXRCEAgent` unchanged. For the serial form, PX4 needs
+`UXRCE_DDS_CFG` set to that port and the port's `SER_*_BAUD` equal to `-b`. An agent already
+running with the same arguments is replaced; agents on other ports stay up.
+
+`state_bridge` publishes `nav_msgs/Odometry` on `/sarax/odom` (pose of the base in `world`, ENU;
+twist in the base frame, FLU) and the TF `world` -> `sarax_plus_0/base_link`. Stamps use the node
+clock, so `use_sim_time` follows the platform profile (`sitl`: true, `hw`: false). Use the frame
+helpers (`sarax::frames` in C++, `sarax_px4_bridge.frames` in Python) for every ENU/FLU <-> NED/FRD
+conversion; the unit tests run with `SARAX_BUILD_TESTING=ON pixi run build` then
+`colcon test --packages-select sarax_px4_bridge`.
 
 ### Choosing a controller
 
@@ -505,6 +462,39 @@ ros2 launch sarax_description view_robot.launch.py   # RViz
 
 ---
 
+## Arm kinematics: joints versus motors
+
+The URDF and Gazebo describe the manipulator as a **serial chain**: `mani_joint_1` moves link 3, and `mani_joint_2` is the elbow, an angle measured against link 3. **The real arm is not a serial chain.** Both AK60 motors sit on the vehicle base. Motor 1 turns link 3. Motor 2 drives link 4 through a belt along link 3, so the angle of motor 2 is referenced to the vehicle, not to link 3. A motor angle is therefore not a joint angle, and the software maps between the two.
+
+![Serial chain in the URDF versus the belt-driven arm](docs/figures/arm_serial_vs_belt.png)
+
+| | Joint space | Motor space |
+|---|---|---|
+| What it is | the serial chain of the URDF: `q1`, `q2` (elbow angle) | what the AK60 encoders read: `a1`, `a2` (both against the vehicle) |
+| Who uses it | impedance controller and its laws, `/joint_states`, `~/reference`, the planner, the poses, the URDF | the AK60 driver (`TmotorAk60System`), the CAN bus |
+| Where it applies | simulation (Gazebo drives the joints directly) and the controllers on every target | real arm and `mock`, below `SaraxArmSystem` |
+
+**The mapping** is a four-bar-linkage transmission declared in the URDF (`sarax_description/urdf/belt_transmission.xacro`, a `<transmission>` inside `<ros2_control>`). Humble's `ros2_control` parses it but does not apply it, so `sarax_arm_system/SaraxArmSystem` loads it and applies it on top of the unmodified motor-space driver:
+
+$$q_1 = a_1, \qquad q_2 = a_2 - a_1 \qquad\text{(unit belt ratio, } n = \text{ratio}\cdot\text{sign)}, \qquad \tau_{m1} = \tau_{j1} - \tau_{j2}, \quad \tau_{m2} = \tau_{j2}$$
+
+The controllers only see joint space, under the joint names. The driver only sees motor space and knows nothing about the belt. With `hardware:=gazebo` there is no mapping, because the simulated model is the serial chain itself. The belt `ratio` and `sign` are the `belt` entry of the hardware profile (and the `belt_ratio` / `belt_sign` xacro arguments). They are 1 and +1 until the bench measures them. `test_arm_transmission` checks the angle and torque mappings.
+
+The picture below uses the URDF model to show the difference. The same four link-3 angles are shown twice. On the real arm, turning only motor 1 swings link 3 while link 4 keeps pointing the same way. A serial chain would carry link 4 along with link 3.
+
+![Motor 1 alone versus joint 1 alone](docs/figures/arm_motor_vs_joint_motion.png)
+
+What follows from it:
+
+- **Torque limits are per motor, after the mapping.** Motor 1 carries $\tau_{j1} - \tau_{j2}$, so joint torques of 4 and −4 N·m ask motor 1 for 8 N·m. `SaraxArmSystem::write()` clamps each motor to the URDF effort limit for that reason (see [Control Law](#control-law)).
+- **Gravity depends on link 4's angle against the vehicle.** That is the motor-2 angle `a2`, up to the sign convention below, not the elbow angle `q2`. The gravity laws use $\sin(q_1 - q_2)$ in URDF coordinates, where the joint axes are antiparallel.
+- **Numbers from the ROS 1 stack are not joint angles.** Its controller works in motor-like coordinates (it converts the simulated elbow with `q3 = q2 − q1`). ROS 1 values such as its fold and extend poses must be converted before they are used as `mani_joint_*` values: `q2 = q3c + q1`. The poses in `arm_poses` are converted that way (stowed 75°/155°, extended −60°/30°).
+- **Do not treat the two spaces as interchangeable.** A joint-space angle sent to a motor-space driver, or the reverse, moves link 4 by the wrong amount.
+
+> **Open point, to settle on the bench.** The figure follows the URDF axes, where holding link 4's direction means `mani_joint_2 = mani_joint_1`. The transmission with `belt_sign = +1` gives `q2 = a2 − a1`, so holding motor 2 would give `q2 = −q1`. Either the real belt reverses the direction (`belt_sign = −1`) or the motor encoders have the opposite sign. Measure the belt `ratio` and `sign` on the arm before trusting joint-space values on the vehicle.
+
+---
+
 ## Control Law
 
 The impedance controller implements:
@@ -517,19 +507,20 @@ $$\tau = K_d(q_d - q) + D_d(\dot{q}_d - \dot{q}) + g(q)$$
 | $D_d$ | Diagonal damping (N·m·s/rad) | `[10.0, 10.0]` |
 | $g(q)$ | Gravity compensation torque | enabled in PDGravityLaw |
 
-Torque commands are clamped to ±30 N·m per joint. The stiffness term is saturated when $|q - q_d| >$ `max_position_error` (default 0.5 rad) to prevent runaway on bad references.
+Torque is limited to ±5 N·m, taken from the URDF `effort_limit` (the only source; the joint `<limit effort>`, the ros2_control effort `min`/`max` and the AK60 driver limit all come from it). It is enforced in two places: the impedance controller clamps its joint-space command per joint (defence in depth, so a command is bounded before it reaches the hardware layer), and `SaraxArmSystem::write()` clamps the motor-space effort per motor after the belt transmission. The second one is the binding limit: motor 1 carries $\tau_{j1} - \tau_{j2}$, so joint torques of 4 and -4 N·m command 8 N·m on motor 1 and are clamped to 5. Change it with the `effort_limit` xacro argument. The stiffness term is saturated when $|q - q_d| >$ `max_position_error` (default 0.5 rad) to prevent runaway on bad references.
 
 ### Gravity compensation
 
 `sarax_impedance_controller::PDGravityLaw` keeps the existing PD terms and adds:
 
 ```text
-gravity_1 = -g * sin(theta1) * (m2*d2 + m3*L2)
-gravity_2 = -g * sin(theta2) * m3*d3
+gravity_1 = -g * ((m2*d2 + m3*L2) * sin(q1) + m3*d3 * sin(q1 - q2))
+gravity_2 =  g * m3*d3 * sin(q1 - q2)
 ```
 
-`theta1` and `theta2` are the measured angles in radians for `mani_joint_1` and
-`mani_joint_2`. Configure the following parameters under
+`q1` and `q2` are the URDF joint angles in radians of `mani_joint_1` and `mani_joint_2`
+(serial joint coordinates; the `q1 - q2` coupling follows from the antiparallel joint axes in the
+URDF). It agrees with the Pinocchio law when the constants match the URDF. Configure the following parameters under
 `joint_impedance_controller.ros__parameters` in
 `src/sarax_bringup/config/controllers.yaml`:
 
@@ -541,6 +532,15 @@ gravity_2 = -g * sin(theta2) * m3*d3
 | `gravity_d2` | `0.2587` | Its center-of-mass distance from its pivot, m |
 | `gravity_m3` | `0.113791` | Second moving link mass, kg |
 | `gravity_d3` | `0.2` | Its center-of-mass distance from its pivot, m |
+
+#### Pinocchio gravity law
+
+`impedance_law: sarax_impedance_controller::PDPinocchioGravityLaw` computes $g(q)$ with Pinocchio's RNEA
+(`v = a = 0`) on the `robot_description` URDF (`base_link` fixed, gravity along $-z$ of `base_link`).
+Masses, centres of mass and joint axes come from the URDF, so the `gravity_*` parameters are ignored and
+`q` is the URDF joint angle. `PDGravityLaw` stays the default until system identification has checked the URDF
+against the real arm. The controller refuses to configure if the URDF is empty or lacks a controlled joint.
+Like the analytic law, it assumes a level base.
 
 Parameters are validated and read during configuration. After editing the YAML,
 restart bringup to apply them. The equations assume matching angle zeros and
@@ -586,7 +586,20 @@ ros2 topic pub -1 /joint_impedance_controller/gains \
   "{joint_names: [mani_joint_1, mani_joint_2], stiffness: [20.0, 20.0], damping: [8.0, 8.0]}"
 ```
 
-Static parameters (`joints`, `impedance_law`, `effort_limits`, `max_position_error`) require a controller restart to change.
+Static parameters (`joints`, `impedance_law`, `max_position_error`) require a controller restart to change.
+
+### Fold and extend the arm
+
+`~/move_to_pose` (`sarax_msgs/srv/MoveToPose`) ramps the arm to a named pose, `stowed` or `extended`, for safe takeoff and landing:
+
+```bash
+ros2 service call /joint_impedance_controller/move_to_pose sarax_msgs/srv/MoveToPose "{pose: stowed}"
+```
+
+- The poses are the `pose_stowed` / `pose_extended` controller parameters (`[mani_joint_1, mani_joint_2]`, rad). They come from `arm_poses` in the platform profile: the simulator loads them from `config/controllers.yaml` (a test keeps it equal to `profiles/sitl.yaml`), the vehicle from `profiles/hw.yaml` through `ak60_hardware.launch.py`. **The values are the ROS 1 fold and extend poses converted from its controller coordinates** (`controller_user_control.cpp` on `sarax@main`: fold 75°/80°, extend −60°/90°, with `q2 = q3c + q1`), so stowed is 75°/155° and extended −60°/30°. The conversion is confirmed; the absolute values are not bench-verified. Stowed needs `mani_joint_2` = 2.705 rad, so the URDF upper limit is 2.8 rad (the ROS 1 value was 2.6). Check both against the real arm before the first run on the vehicle.
+- The ramp is minimum-jerk, all joints start and stop together, and it takes as long as the slowest joint needs to stay within `ramp_velocity_scale` (default 0.5) x its URDF velocity limit.
+- The reply comes when the request is accepted, not when the ramp ends. `~/reference_active` is true during the ramp. When it ends nothing refreshes the reference, so after `reference_timeout` the watchdog holds the pose and `~/reference_active` goes false.
+- An unknown pose, or a controller that is not active, is refused (`success: false`, with `message`). A new `~/reference` message, or a `q_ref_N` change, takes over from a running ramp; a new request restarts the ramp from the current desired pose.
 
 ### Adding a custom impedance law
 
@@ -614,24 +627,27 @@ Laws are loaded via pluginlib. To add your own:
 ```
 sarax/
 ├── pixi.toml              # environment + task definitions
-├── deps.repos             # vcstool: gz_ros2_control + PX4-Autopilot
+├── deps.repos             # vcstool: gz_ros2_control + PX4-Autopilot + px4_msgs + px4-ros2-interface-lib
+├── docs/figures/          # figures used by this README
 ├── scripts/
-│   ├── install.sh
-│   ├── build.sh
-│   ├── px4.sh
-│   └── ros.sh
+│   ├── install.sh · build.sh · px4.sh · agent.sh · ros.sh
+│   └── hardware.sh · can_setup.sh · motor_hardware.sh   # hardware bringup, CAN setup, arm only
 └── src/
     ├── sarax/
     ├── sarax_msgs/
     ├── sarax_description/
     ├── sarax_impedance_controller/
+    ├── sarax_arm_system/
+    ├── sarax_tmotor_ak60_driver/
     ├── sarax_bringup/
+    ├── sarax_perception/
+    ├── sarax_px4_bridge/
     ├── sarax_gz_sim/
     ├── sarax_torque_poc/
     └── sarax_docs/
 ```
 
-`src/gz_ros2_control/` and `PX4-Autopilot/` are gitignored and cloned by `pixi run install`.
+`src/gz_ros2_control/`, `src/px4_msgs/`, `src/px4-ros2-interface-lib/` and `PX4-Autopilot/` are gitignored and cloned by `pixi run install`.
 
 ---
 

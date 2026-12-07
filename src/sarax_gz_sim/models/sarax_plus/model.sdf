@@ -185,7 +185,7 @@
         <limit>
           <lower>-1.5708</lower>
           <upper>1.5708</upper>
-          <effort>30</effort>
+          <effort>5</effort>
           <velocity>3.14</velocity>
         </limit>
         <dynamics>
@@ -227,10 +227,10 @@
       <axis>
         <xyz>1 0 0</xyz>
         <limit>
-          <lower>-2.6</lower>
-          <upper>2.6</upper>
-          <effort>30</effort>
-          <velocity>3.14</velocity>
+          <lower>-1.9</lower>
+          <upper>2.8</upper>
+          <effort>5</effort>
+          <velocity>1.0</velocity>
         </limit>
         <dynamics>
           <damping>0.7</damping>
@@ -633,11 +633,13 @@
          ApplyJointForce + JointStatePublisher plugins: the controller_manager
          spawned inside Gazebo exposes effort command + position/velocity state
          interfaces for mani_joint_1 and mani_joint_2 natively on the ROS 2 bus.
-         Controllers are loaded from the YAML shipped by sarax_bringup. Update
-         the absolute path below if you relocate the workspace. -->
+         Controllers are loaded from the YAML shipped by sarax_bringup.
+         gz_ros2_control needs an absolute path, so scripts/px4.sh replaces the
+         placeholder below with this workspace's installed controllers.yaml
+         before it spawns the model. -->
     <plugin filename="gz_ros2_control-system"
             name="gz_ros2_control::GazeboSimROS2ControlPlugin">
-      <parameters>/home/ayham/wspaces/sarax_ws/install/sarax_bringup/share/sarax_bringup/config/controllers.yaml</parameters>
+      <parameters>@SARAX_CONTROLLERS_YAML@</parameters>
       <robot_param>robot_description</robot_param>
       <robot_param_node>robot_state_publisher</robot_param_node>
       <ros>
@@ -645,7 +647,25 @@
       </ros>
     </plugin>
 
-    <!-- Forward-facing RGB-D camera used as the inspection sensor. -->
+    <link name='ee_link'>
+      <pose relative_to='ee_fixed_joint'>0 0 0 0 0 0</pose>
+      <inertial>
+        <mass>0.01</mass>
+        <inertia>
+          <ixx>1e-05</ixx><ixy>0</ixy><ixz>0</ixz>
+          <iyy>1e-05</iyy><iyz>0</iyz>
+          <izz>1e-05</izz>
+        </inertia>
+      </inertial>
+    </link>
+    <joint name='ee_fixed_joint' type='fixed'>
+      <pose relative_to='link4'>0 0.4 0 3.14159265 0 1.5707963268</pose>
+      <parent>link4</parent>
+      <child>ee_link</child>
+    </joint>
+
+    <!-- Front-facing RGB-D camera used as the inspection sensor. Its pose must equal the
+         camera_joint origin in sarax_description's URDF (the URDF is the single source). -->
     <link name='camera_link'>
       <pose relative_to='base_link'>0.15 0 0.05 0 0 0</pose>
       <inertial>

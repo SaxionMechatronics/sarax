@@ -17,6 +17,7 @@ Usage:
 """
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, RegisterEventHandler
+from launch.conditions import IfCondition
 from launch.event_handlers import OnProcessExit
 from launch.substitutions import (
     Command,
@@ -25,16 +26,28 @@ from launch.substitutions import (
     PathJoinSubstitution,
 )
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.substitutions import FindPackageShare
+
+from sarax_bringup import profile as sarax_profile
 
 
 def generate_launch_description():
+    prof = sarax_profile.load()  # SARAX_TARGET (default sitl)
+    get = lambda key: sarax_profile.get(prof, key)  # noqa: E731
+    use_sim_time = bool(get("use_sim_time"))
+    camera_tf_pose = [str(v) for v in get("camera_tf")]
     controller_arg = DeclareLaunchArgument(
         "controller",
         default_value="forward_effort_controller",
         description="Which controller to spawn besides joint_state_broadcaster.",
     )
     controller = LaunchConfiguration("controller")
+    camera_arg = DeclareLaunchArgument(
+        "camera",
+        default_value="true",
+        description="Publish the Gazebo camera TF (needs the camera in the spawned model; scripts/ros.sh passes it from SARAX_CAMERA).",
+    )
 
     xacro_file = PathJoinSubstitution(
         [FindPackageShare("sarax_description"), "urdf", "sarax_plus.urdf.xacro"]
@@ -42,13 +55,16 @@ def generate_launch_description():
     robot_description_content = Command(
         [FindExecutable(name="xacro"), " ", xacro_file, " hardware:=gazebo"]
     )
-    robot_description = {"robot_description": robot_description_content}
+    # Wrapped as a string: launch_ros otherwise tries to parse the URDF as YAML.
+    robot_description = {
+        "robot_description": ParameterValue(robot_description_content, value_type=str)
+    }
 
     rsp = Node(
         package="robot_state_publisher",
         executable="robot_state_publisher",
         output="both",
-        parameters=[robot_description, {"use_sim_time": True}],
+        parameters=[robot_description, {"use_sim_time": use_sim_time}],
     )
 
     jsb_spawner = Node(
@@ -78,12 +94,12 @@ def generate_launch_description():
         package="tf2_ros",
         executable="static_transform_publisher",
         arguments=[
-            "-0.15", "0", "0.05",
-            "0", "0", "1", "0",
-            "sarax_plus_0/base_link",
-            "sarax_plus_0/base_link/rgbd_camera",
+            *camera_tf_pose,
+            get("frames.gz_base_link"),
+            get("frames.gz_camera"),
         ],
         output="screen",
+        condition=IfCondition(LaunchConfiguration("camera")),
     )
 
     base_link_bridge = Node(
@@ -92,14 +108,15 @@ def generate_launch_description():
         arguments=[
             "0", "0", "0",
             "0", "0", "0", "1",
-            "sarax_plus_0/base_link",
-            "base_link",
+            get("frames.gz_base_link"),
+            get("frames.base_link"),
         ],
         output="screen",
     )
 
     return LaunchDescription([
         controller_arg,
+        camera_arg,
         rsp,
         jsb_spawner,
         after_jsb,
