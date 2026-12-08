@@ -17,7 +17,8 @@ CLOUD_MIN_Z="${SARAX_CLOUD_MIN_Z:-0.30}"
 CLOUD_MAX_Z="${SARAX_CLOUD_MAX_Z:-4.20}"
 CLOUD_MAX_RANGE="${SARAX_CLOUD_MAX_RANGE:-6.0}"
 DOMAIN_ID="${ROS_DOMAIN_ID:-0}"
-MIDDLEWARE="${RMW_IMPLEMENTATION:-rmw_cyclonedds_cpp}"
+# Empty: RMW_IMPLEMENTATION is not set, so the ROS default (Fast DDS) is used.
+MIDDLEWARE="${RMW_IMPLEMENTATION:-}"
 LOCALHOST_ONLY="${ROS_LOCALHOST_ONLY:-0}"
 FILTER_BIN="$REPO/install/sarax_perception/lib/sarax_perception/cloud_filter_node"
 
@@ -67,8 +68,15 @@ set +u
 source "$REPO/install/setup.bash"
 set -u
 export ROS_DOMAIN_ID="$DOMAIN_ID"
-export RMW_IMPLEMENTATION="$MIDDLEWARE"
 export ROS_LOCALHOST_ONLY="$LOCALHOST_ONLY"
+# Only pass an RMW on when one was requested; otherwise both processes use the ROS default.
+RMW_ENV=()
+if [[ -n "$MIDDLEWARE" ]]; then
+    export RMW_IMPLEMENTATION="$MIDDLEWARE"
+    RMW_ENV=(RMW_IMPLEMENTATION="$MIDDLEWARE")
+else
+    unset RMW_IMPLEMENTATION
+fi
 
 pids=()
 cleanup() {
@@ -84,11 +92,11 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 echo "RealSense -> $POINTS_TOPIC -> ROI filter -> $FILTERED_TOPIC"
-echo "ROS_DOMAIN_ID=$ROS_DOMAIN_ID RMW_IMPLEMENTATION=$RMW_IMPLEMENTATION"
+echo "ROS_DOMAIN_ID=$ROS_DOMAIN_ID RMW_IMPLEMENTATION=${MIDDLEWARE:-<ROS default>}"
 
 # Keep the camera process free of the default environment's Python and libraries.
 setsid pixi run --clean-env -e camera /usr/bin/env \
-    ROS_DOMAIN_ID="$ROS_DOMAIN_ID" RMW_IMPLEMENTATION="$RMW_IMPLEMENTATION" \
+    ROS_DOMAIN_ID="$ROS_DOMAIN_ID" ${RMW_ENV[@]+"${RMW_ENV[@]}"} \
     ROS_LOCALHOST_ONLY="$ROS_LOCALHOST_ONLY" \
     ros2 run realsense2_camera realsense2_camera_node \
     --ros-args \

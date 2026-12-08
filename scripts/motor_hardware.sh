@@ -40,7 +40,8 @@ source "$REPO/install/setup.bash"
 set -u
 export ROS_DOMAIN_ID=0
 export LD_LIBRARY_PATH="$REPO/.pixi/envs/default/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+# RMW: not set here, so the ROS default (Fast DDS) is used, like every other task.
+# An RMW_IMPLEMENTATION exported by the caller is still respected.
 
 for tool in ip python ros2 sudo; do
     if ! command -v "$tool" >/dev/null; then
@@ -59,13 +60,15 @@ CAN_INTERFACE="${CAN_INTERFACE:-${SARAX_CAN_INTERFACE:-$(profile_get can_interfa
 CAN_BITRATE="$(profile_get can_bitrate)"
 # Check the ROS installation before changing the adapter state.
 ros2 pkg prefix sarax_bringup >/dev/null
-ros2 pkg prefix rmw_cyclonedds_cpp >/dev/null
+if [[ -n "${RMW_IMPLEMENTATION:-}" ]]; then
+    ros2 pkg prefix "$RMW_IMPLEMENTATION" >/dev/null
+fi
 
 # shellcheck source=scripts/can_setup.sh
 source "$REPO/scripts/can_setup.sh"
 sarax_can_setup "$CAN_INTERFACE" "$CAN_BITRATE"
 
-echo "Launching with CAN interface $CAN_INTERFACE, ROS_DOMAIN_ID=$ROS_DOMAIN_ID and RMW_IMPLEMENTATION=$RMW_IMPLEMENTATION."
+echo "Launching with CAN interface $CAN_INTERFACE, ROS_DOMAIN_ID=$ROS_DOMAIN_ID and RMW_IMPLEMENTATION=${RMW_IMPLEMENTATION:-<ROS default>}."
 echo "Continue the manual hardware/zero/enable/controller sequence in terminal 2."
 # Motor settings come from the hw profile (the launch file reads it too), so editing
 # hw.yaml needs only a task restart, not a rebuild. Command-line launch arguments

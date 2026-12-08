@@ -180,8 +180,10 @@ pixi shell
 source install/setup.bash
 export LD_LIBRARY_PATH="$PWD/.pixi/envs/default/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export ROS_DOMAIN_ID=0
-export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 ```
+
+No `RMW_IMPLEMENTATION` is set anywhere: every task uses the ROS default (Fast DDS),
+so all terminals and machines talk to each other without extra setup.
 
 Then run these commands one at a time, checking that each succeeds before the
 next. Zeroing defines the motors' current positions as zero:
@@ -245,8 +247,8 @@ pixi run hardware hardware:=mock                    # mock arm, no CAN adapter, 
   under torque, so use it for the wiring, the recording and the services, not for dynamics.
   Arm arguments such as `motor_1_stiffness:=8.0` go to `ak60_hardware.launch.py`.
 - **Agent**: `scripts/agent.sh` with `agent_args` (default `udp4 -p 8888`, which is SITL);
-  `agent:=false` if you run it yourself. The agent speaks Fast DDS, so this task uses
-  `rmw_fastrtps_cpp` (override with `RMW_IMPLEMENTATION`); a second terminal needs the same.
+  `agent:=false` if you run it yourself. The agent speaks Fast DDS, which is also the
+  ROS default that every task uses (no `RMW_IMPLEMENTATION` is set).
   `ROS_DOMAIN_ID` defaults to 0 and must equal PX4's `UXRCE_DDS_DOM_ID`.
 - **Recording**: one bag per flight in `$SARAX_BAG_DIR` (default `bags/`, git-ignored) as
   `flight_<timestamp>`, started with the launch and closed when you stop it with Ctrl+C. The
@@ -298,7 +300,7 @@ starting with `/`, with different input and output names. Available arguments:
 | `max_z` | `4.20` | `SARAX_CLOUD_MAX_Z` |
 | `max_range` | `6.0` | `SARAX_CLOUD_MAX_RANGE` |
 | `ros_domain_id` | `0` | `ROS_DOMAIN_ID` |
-| `rmw_implementation` | `rmw_cyclonedds_cpp` | `RMW_IMPLEMENTATION` |
+| `rmw_implementation` | unset (ROS default, Fast DDS) | `RMW_IMPLEMENTATION` |
 | `ros_localhost_only` | `0` | `ROS_LOCALHOST_ONLY` |
 
 Command-line arguments take precedence over existing environment variables;

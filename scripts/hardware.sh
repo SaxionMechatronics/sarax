@@ -53,9 +53,8 @@ source "$REPO/install/setup.bash"
 set -u
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-0}"
 export LD_LIBRARY_PATH="$REPO/.pixi/envs/default/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-# The XRCE agent speaks Fast DDS, so the ROS side must too (motor_hardware.sh uses Cyclone
-# DDS, which cannot see the agent). Terminal 2 for manual commands needs the same RMW.
-export RMW_IMPLEMENTATION="${RMW_IMPLEMENTATION:-rmw_fastrtps_cpp}"
+# RMW: not set here, so the ROS default (Fast DDS) is used, like every other task. The XRCE
+# agent speaks Fast DDS too. An RMW_IMPLEMENTATION exported by the caller is still respected.
 export SARAX_AGENT_SCRIPT="$REPO/scripts/agent.sh"
 export SARAX_BAG_DIR="${SARAX_BAG_DIR:-$REPO/bags}"
 
@@ -70,7 +69,9 @@ if [[ "$(python3 -m sarax_bringup.profile --default hw target)" != hw ]]; then
     exit 1
 fi
 ros2 pkg prefix sarax_bringup >/dev/null
-ros2 pkg prefix "$RMW_IMPLEMENTATION" >/dev/null
+if [[ -n "${RMW_IMPLEMENTATION:-}" ]]; then
+    ros2 pkg prefix "$RMW_IMPLEMENTATION" >/dev/null
+fi
 
 CAN_ARGS=()
 if [[ "$HARDWARE" == mock ]]; then
